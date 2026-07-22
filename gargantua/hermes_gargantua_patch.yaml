@@ -1,0 +1,133 @@
+# Hermes Workflow: Gargantua Schwarzschild Raytracer V1 -> V2 Incremental Patch
+# Base Commit: 2433c48 (V1 基线版本)
+# Target Commit: 83e6ec1 (V2 修复上线版)
+workflow_metadata:
+  agent_id: Gargantua_Patch_Engine
+  version: v2.0
+  workflow_type: incremental_web_patch
+  visual_lock: true
+  read_only_assets:
+    - js/shaders.js
+    - index.html
+    - css/style.css
+    - vendor/**/*
+    - audio/**/*
+  editable_file_list:
+    - js/main.js
+  max_runtime: 1800s
+  signals:
+    ready: BASELINE_READY
+    patched: PATCH_COMPLETE
+    passed: ALL_TEST_PASS
+    finish: WORKFLOW_FINISHED
+    fail: WORKFLOW_FAILURE
+
+stages:
+  - name: STAGE_INIT
+    display_name: 基线环境初始化 & 快照锁定
+    depends_on: []
+    tasks:
+      - name: pull_baseline
+        action: git_checkout
+        params:
+          ref: 2433c48
+      - name: asset_hash_verify
+        action: terminal_run
+        params:
+          cmd: sha256sum index.html css/** js/shaders.js vendor/** audio/** > asset_baseline.hash
+      - name: launch_dev_server
+        action: terminal_run
+        params:
+          background: true
+          cmd: python3 -m http.server 8792 --directory ./
+      - name: syntax_precheck
+        action: terminal_run
+        params:
+          cmd: node --check js/main.js && node --check js/shaders.js
+    emit_signal: BASELINE_READY
+
+  - name: STAGE_PATCH
+    display_name: 增量定点代码修补（仅修改 js/main.js）
+    depends_on: [STAGE_INIT]
+    tasks:
+      - name: patch_webgl_context_handler
+        description: 完善webglcontextlost/restored、渲染try/catch容错
+      - name: patch_url_param_priority
+        description: 新增urlOverrideKeys，重构默认→localStorage→URL→手动操作优先级
+      - name: patch_debug_bloom_switch
+        description: Debug3~9自动关闭Bloom，切换视图自动恢复参数
+      - name: patch_cinematic_auto_orbit
+        description: 电影模式下点击Auto-Orbit先退出影片轨道再开启旋转
+      - name: patch_audio_sync_logic
+        description: 删除固定7.03s偏移，实现metadata安全alignMainToCine函数
+      - name: patch_visibility_raf_guard
+        description: 前后台休眠保护，防止多RAF、影片时间跳跃
+      - name: diff_snapshot
+        action: terminal_run
+        params:
+          cmd: git diff > patch_diff.log
+    emit_signal: PATCH_COMPLETE
+
+  - name: STAGE_VALIDATE
+    display_name: 并行自动化验收测试套件
+    depends_on: [STAGE_PATCH]
+    parallel_tasks:
+      - name: suite_static_check
+        display: 静态语法&资源校验
+        action: script_run
+        file: v2_common.py
+      - name: suite_shot_render
+        display: Shot截图接口7组用例测试
+        action: script_run
+        file: v2_shots.py
+      - name: suite_logic_function
+        display: 参数优先级、RESET、UI交互
+        action: script_run
+        file: v2_logic.py
+      - name: suite_audio_timing
+        display: 音频时序、阻塞容错、防多实例
+        action: script_run
+        file: v2_audio.py
+      - name: suite_webgl_recovery
+        display: WebGL上下文丢失/恢复模拟
+        action: script_run
+        file: v2_webgl.py
+      - name: suite_bloom_control
+        display: Debug视图Bloom开关判定
+        action: script_run
+        file: v2_bloom.py
+      - name: suite_visual_regression
+        display: V1/V2截图像素差分视觉回归
+        action: script_run
+        file: v2_visual.py
+    pass_condition: all_suites_success
+    emit_signal: ALL_TEST_PASS
+
+  - name: STAGE_EXPORT
+    display_name: 版本固化、产物打包、交付报告生成
+    depends_on: [STAGE_VALIDATE]
+    tasks:
+      - name: git_commit_freeze
+        action: terminal_run
+        params:
+          cmd: >
+            git add js/main.js patch_diff.log &&
+            git commit -m "Gargantua V2: incremental bugfix suite"
+      - name: export_artifact
+        action: terminal_run
+        params:
+          cmd: tar -czf gargantua_v2_release.tar.gz index.html css/ js/ vendor/ audio/ *.log
+      - name: build_audit_report
+        action: llm_generate
+        template: gargantua_audit_template.md
+    emit_signal: WORKFLOW_FINISHED
+
+runtime_commands:
+  - cmd: /hermes run Gargantua_Patch_Engine
+    desc: 从头完整执行全流水线
+  - cmd: /hermes validate Gargantua_Patch_Engine
+    desc: 跳过修补，直接执行全部测试套件
+  - cmd: /hermes rollback Gargantua_Patch_Engine ref=2433c48
+    desc: 回滚至V1基线版本
+  - cmd: /hermes export diff Gargantua_Patch_Engine
+    desc: 导出完整变更diff文件
